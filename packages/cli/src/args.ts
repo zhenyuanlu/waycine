@@ -177,6 +177,20 @@ export function parseSsFlag(value: string): Supersample {
   return hit;
 }
 
+/** `--encoder` values: an encoder by name, or `auto` for nvenc when it works and x264 otherwise. */
+export const ENCODER_CHOICES = ['auto', 'nvenc', 'x264'] as const;
+/** One `--encoder` value. */
+export type EncoderChoice = (typeof ENCODER_CHOICES)[number];
+
+/** Parses `--encoder auto|nvenc|x264`. */
+export function parseEncoderFlag(value: string): EncoderChoice {
+  const hit = ENCODER_CHOICES.find((c) => c === value.trim());
+  if (hit === undefined) {
+    throw usageError(`--encoder must be one of ${ENCODER_CHOICES.join(', ')} (got "${value}").`);
+  }
+  return hit;
+}
+
 /** Font files given with `--font role=path`. */
 export interface FontFiles {
   /** Display face (titles, city, stats). */

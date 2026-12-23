@@ -55,6 +55,9 @@ Format flags for one run: `--aspect 16:9|9:16|1:1|4:5`, `--short 720|1080|1440|2
 `--size WxH`, `--fps`, `--ss 2` (2x supersampling), `--segments`, and
 `--font display=<file>` / `--font body=<file>` for your own fonts.
 
+Videos are encoded with x264 on the CPU; `--encoder nvenc` uses an NVIDIA
+graphics card instead, and `--encoder auto` uses it when it works.
+
 Videos are H.264 High, yuv420p, BT.709, with the exact frame rate (29.97 is
 30000/1001) and the index at the front of the file. An MP4 is written to a
 temporary file first and renamed only when ffmpeg succeeds, so a failed or

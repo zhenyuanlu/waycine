@@ -18,7 +18,7 @@ import {
   type WaycineProject,
 } from 'waycine/node';
 import { CliError, EXIT_INTERRUPTED } from './args.js';
-import { type EncodeSettings, startEncoder } from './ffmpeg.js';
+import { type EncodeSettings, startEncoder, type VideoEncoder } from './ffmpeg.js';
 
 /**
  * Largest supersampled frame in px (4096 x 4096 = 16.7 M): `output.supersample: 2`
@@ -167,8 +167,10 @@ export interface EncodeOptions {
   from?: number;
   /** Last frame (inclusive). Default the last frame. */
   to?: number;
-  /** x264 CRF. Default 16. */
+  /** Quality, 0..51, as x264 CRF. Default 16. */
   crf?: number;
+  /** Encoder. Default `x264`. */
+  encoder?: VideoEncoder;
   /** Called after each frame with the count done and the total. */
   onFrame?: (done: number, total: number) => void;
   /** Stops the encode (Ctrl+C): ffmpeg is killed and `encodeRange` rejects with exit code 130. */
@@ -198,6 +200,7 @@ export async function encodeRange(
     height: renderer.height,
     fps: renderer.compiled.fps,
     crf: opts.crf ?? 16,
+    encoder: opts.encoder ?? 'x264',
     out: opts.out,
   };
   mkdirSync(dirname(opts.out), { recursive: true });

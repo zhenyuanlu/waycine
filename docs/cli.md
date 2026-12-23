@@ -13,7 +13,8 @@ Requirements:
 - Node.js 22.12 or newer.
 - For MP4 output: an ffmpeg build with the `libx264` encoder (most builds
   include it). Stills, PNG sequences and every other command work without
-  ffmpeg.
+  ffmpeg. Encoding on an NVIDIA graphics card is optional (`--encoder`, see
+  [Encoding](#encoding)).
 
 ```sh
 npm install -g waycine-cli
@@ -105,7 +106,8 @@ is not changed.
 | `--from <n>` | `0` | First frame to render |
 | `--to <n>` | last frame | Last frame to render, inclusive |
 | `--ffmpeg <path>` | `WAYCINE_FFMPEG`, then `PATH` | ffmpeg executable |
-| `--crf <n>` | `16` | x264 quality, 0 to 51; lower is better and bigger |
+| `--encoder <name>` | `x264` | `x264` encodes on the CPU, `nvenc` on an NVIDIA graphics card, `auto` takes `nvenc` when it works and `x264` otherwise |
+| `--crf <n>` | `16` | Quality, 0 to 51; lower is better and bigger. The x264 CRF; with `nvenc` it sets `-cq` |
 | `-q, --quiet` | | Print nothing but errors |
 
 `still` takes `--frame <n>` (see `waycine info` for frame numbers), `-o` and the
@@ -144,6 +146,32 @@ The result is H.264 High, yuv420p, BT.709 limited range with all four colour
 tags set, a keyframe every two seconds, the exact frame rate, and the index at
 the front of the file for streaming. `-g` is twice the frame rate; `-r` is the
 exact rational for the chosen rate.
+
+### NVIDIA graphics cards
+
+`--encoder nvenc` hands the encoding to the card. Frames are still drawn on the
+CPU, and ffmpeg still converts them to yuv420p there, so an export usually
+finishes only a little sooner; the gain is the CPU time that x264 would have
+used. `--encoder auto` does the same when it can and uses x264 otherwise, so one
+command works on computers with and without a card.
+
+Only the codec settings change. Profile, pixel format, colour tags, the longest
+keyframe distance, the B-frames and fast start are the same as above:
+
+```sh
+-c:v h264_nvenc -preset p7 -tune hq -rc vbr -b:v 0 -cq 24 -multipass fullres -rc-lookahead 32 -b_ref_mode middle
+```
+
+`-cq` is `--crf` plus 8 (at most 51). At the default quality this gives about
+the picture of x264 on rendered map frames, in a file about 25% to 40% larger.
+`--crf 0` is not lossless with `nvenc`. The two encoders do not write the same
+file, and `auto` can pick a different one on another computer: keep the default
+where the output has to be the same everywhere.
+
+Before rendering, `nvenc` and `auto` encode one small test picture with these
+settings, so it takes an ffmpeg with `h264_nvenc` and an NVIDIA card and driver
+that accept them (older cards may not). When the test fails, `--encoder nvenc`
+stops with ffmpeg's message and `auto` goes on with x264.
 
 ## Examples
 
