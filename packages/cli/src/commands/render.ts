@@ -6,13 +6,14 @@ import {
   CliError,
   OUTPUT_OPTIONS,
   parseCommand,
+  parseEncoderFlag,
   parseIntFlag,
   projectArg,
   readOutputOverrides,
   stringFlag,
   usageError,
 } from '../args.js';
-import { findFfmpeg } from '../ffmpeg.js';
+import { chooseEncoder, findFfmpeg, nvencCq, probeNvenc } from '../ffmpeg.js';
 import { createProgress, type Io } from '../io.js';
 import { applyOverrides, loadProjectForRender } from '../project.js';
 import { encodeRange, FrameRenderer, interruptedError, releaseFrameMemory } from '../render.js';
@@ -44,7 +45,10 @@ Format (override the project's output settings):
 
 Encoding:
   --ffmpeg <path>         ffmpeg to use (default: WAYCINE_FFMPEG, then PATH)
-  --crf <n>               x264 quality, 0..51, lower is better (default 16)
+  --encoder <name>        x264 (CPU, default), nvenc (NVIDIA card) or auto
+                          (nvenc when it works, else x264)
+  --crf <n>               Quality, 0..51, lower is better (default 16): the
+                          x264 CRF; with nvenc it sets -cq to n + 8
   -q, --quiet             Print nothing but errors
 `;
 
@@ -55,6 +59,7 @@ const OPTIONS = {
   from: { type: 'string' },
   to: { type: 'string' },
   ffmpeg: { type: 'string' },
+  encoder: { type: 'string' },
   crf: { type: 'string' },
   quiet: { type: 'boolean', short: 'q' },
 } as const;
@@ -161,6 +166,8 @@ export async function renderCommand(io: Io, args: readonly string[]): Promise<nu
   const overrides = readOutputOverrides(values);
   const crfText = stringFlag(values, 'crf');
   const crf = crfText === undefined ? 16 : parseIntFlag('crf', crfText, 0, 51);
+  const encoderText = stringFlag(values, 'encoder');
+  const choice = encoderText === undefined ? 'x264' : parseEncoderFlag(encoderText);
   const fromText = stringFlag(values, 'from');
   const toText = stringFlag(values, 'to');
 
@@ -169,6 +176,10 @@ export async function renderCommand(io: Io, args: readonly string[]): Promise<nu
     out === undefined
       ? undefined
       : findFfmpeg({ flag: stringFlag(values, 'ffmpeg'), env: io.env, cwd: io.cwd });
+  // Also before the compile: an nvenc that was asked for and does not work fails fast.
+  const chosen =
+    ffmpeg === undefined ? undefined : await chooseEncoder(choice, () => probeNvenc(ffmpeg));
+  const encoder = chosen?.encoder;
 
   const { project } = loadProjectForRender(io, file, quiet);
   applyOverrides(io, project, overrides, quiet);
@@ -200,6 +211,15 @@ export async function renderCommand(io: Io, args: readonly string[]): Promise<nu
         `${project.output.exportMode} mode${ss}\n`,
     );
     if (req) io.stderr('Supersampling skipped: 2x would exceed 4096 x 4096 pixels.\n');
+    if (encoder === 'nvenc') {
+      io.stderr(`Encoding on the NVIDIA card (h264_nvenc, cq ${nvencCq(crf)}).\n`);
+    }
+    if (chosen?.fallback !== undefined) {
+      io.stderr(
+        'NVIDIA encoding is not available here (--encoder nvenc shows why); ' +
+          'encoding with x264 on the CPU.\n',
+      );
+    }
     for (const w of renderer.compiled.warnings)
       io.stderr(`warning (layout) ${w.path}  ${w.message}\n`);
   }
@@ -224,7 +244,7 @@ export async function renderCommand(io: Io, args: readonly string[]): Promise<nu
     try {
       await encodeRange(
         renderer,
-        { ffmpeg, out: tmp, from: a, to: b, crf, onFrame, signal },
+        { ffmpeg, out: tmp, from: a, to: b, crf, encoder, onFrame, signal },
         framesPath === undefined ? undefined : writePng,
       );
       renameSync(tmp, target);

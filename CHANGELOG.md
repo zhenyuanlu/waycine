@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `waycine render --encoder x264|nvenc|auto`: encode the MP4 on an NVIDIA
+  graphics card (`h264_nvenc`). The default stays `x264` on the CPU, with
+  the same ffmpeg arguments as before. `auto` uses the card when a test
+  picture encodes and x264 otherwise; `--crf` sets the quality of both.
+
 ## [0.1.1] - 2026-10-12
 
 ### Changed

@@ -4,7 +4,15 @@ import { dirname, join } from 'node:path';
 import { afterAll, describe, expect, it } from 'vitest';
 import { validateProject } from 'waycine/node';
 import { partialPath, segmentFileName } from '../src/commands/render.js';
-import { encoderArgs, findFfmpeg, searchPath, VIDEO_FILTER } from '../src/ffmpeg.js';
+import {
+  chooseEncoder,
+  encoderArgs,
+  findFfmpeg,
+  nvencCq,
+  probeNvenc,
+  searchPath,
+  VIDEO_FILTER,
+} from '../src/ffmpeg.js';
 import {
   downsample2x,
   effectiveSupersample,
@@ -34,6 +42,8 @@ function localFfprobe(ffmpeg: string): string | undefined {
 
 const ffmpeg = localFfmpeg();
 const ffprobe = ffmpeg === undefined ? undefined : localFfprobe(ffmpeg);
+/** True when this machine can encode with nvenc (an NVIDIA card and a matching ffmpeg). */
+const nvenc = ffmpeg !== undefined && (await probeNvenc(ffmpeg)) === undefined;
 
 describe('waycine still', () => {
   it('writes a 1920x1080 PNG of the season at its output size', async () => {
@@ -215,6 +225,88 @@ describe('ffmpeg lookup and arguments', () => {
     );
     expect(VIDEO_FILTER).toMatch(/^scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,/);
   });
+
+  it('changes only the codec settings for nvenc', () => {
+    const base = {
+      width: 1920,
+      height: 1080,
+      fps: { num: 30000, den: 1001 },
+      crf: 16,
+      out: 'out.mp4',
+    };
+    const x264 = encoderArgs(base);
+    expect(encoderArgs({ ...base, encoder: 'x264' })).toEqual(x264);
+    const card = encoderArgs({ ...base, encoder: 'nvenc' });
+    const from = x264.indexOf('-c:v');
+    const rest = x264.indexOf('-profile:v');
+    expect(card.slice(0, from)).toEqual(x264.slice(0, from));
+    expect(card.slice(from, card.indexOf('-profile:v')).join(' ')).toBe(
+      '-c:v h264_nvenc -preset p7 -tune hq -rc vbr -b:v 0 -cq 24 -multipass fullres ' +
+        '-rc-lookahead 32 -b_ref_mode middle',
+    );
+    expect(card.slice(card.indexOf('-profile:v'))).toEqual(x264.slice(rest));
+  });
+
+  it('maps --crf to -cq eight steps higher, never to 0 (nvenc: no target) or past 51', () => {
+    expect([0, 16, 17, 43, 44, 51].map(nvencCq)).toEqual([8, 24, 25, 51, 51, 51]);
+  });
+});
+
+describe('--encoder', () => {
+  const works = async (): Promise<undefined> => undefined;
+  const fails = async (): Promise<string> => 'no capable devices';
+
+  it('never tests the card for x264', async () => {
+    const probe = async (): Promise<string> => {
+      throw new Error('probed');
+    };
+    expect(await chooseEncoder('x264', probe)).toEqual({ encoder: 'x264' });
+  });
+
+  it('takes nvenc when the test picture encodes', async () => {
+    expect(await chooseEncoder('auto', works)).toEqual({ encoder: 'nvenc' });
+    expect(await chooseEncoder('nvenc', works)).toEqual({ encoder: 'nvenc' });
+  });
+
+  it('falls back to x264 in auto and stops when nvenc was asked for by name', async () => {
+    expect(await chooseEncoder('auto', fails)).toEqual({
+      encoder: 'x264',
+      fallback: 'no capable devices',
+    });
+    await expect(chooseEncoder('nvenc', fails)).rejects.toThrow(
+      /--encoder nvenc does not work.*no capable devices/,
+    );
+  });
+
+  it('rejects another value as a usage error', async () => {
+    const r = await run(['render', SEASON, '-o', join(scratch.dir, 'x.mp4'), '--encoder', 'gpu']);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toContain('--encoder must be one of auto, nvenc, x264');
+  });
+
+  // Node stands in for an ffmpeg that cannot use a graphics card: it rejects the options.
+  it('stops before rendering when nvenc does not work, keeping the old output', async () => {
+    const dir = join(scratch.dir, 'no-card');
+    mkdirSync(dir, { recursive: true });
+    const out = join(dir, 'trip.mp4');
+    writeFileSync(out, 'keep me');
+    const args = ['render', SEASON, '-o', out, '--ffmpeg', process.execPath];
+    const r = await run([...args, '--encoder', 'nvenc']);
+    expect(r.code).toBe(1);
+    expect(r.stderr).toContain('--encoder nvenc does not work');
+    expect(r.stderr).not.toContain('Rendering');
+    expect(readFileSync(out, 'utf8')).toBe('keep me');
+    expect(readdirSync(dir)).toEqual(['trip.mp4']);
+  });
+
+  it('says so and goes on with x264 in auto', async () => {
+    const out = join(scratch.dir, 'auto-fallback.mp4');
+    const args = ['render', SEASON, '-o', out, '--ffmpeg', process.execPath];
+    const r = await run([...args, '--encoder', 'auto']);
+    expect(r.stderr).toContain('encoding with x264 on the CPU');
+    // The stand-in cannot encode either, so the export itself then fails.
+    expect(r.stderr).toContain('ffmpeg stopped unexpectedly');
+  });
 });
 
 describe('supersampling helpers', () => {
@@ -314,6 +406,67 @@ describe.skipIf(ffmpeg === undefined || ffprobe === undefined)('waycine render (
       color_primaries: 'bt709',
     });
   });
+});
+
+describe.skipIf(!nvenc || ffprobe === undefined)('waycine render --encoder (nvenc)', () => {
+  it.each(['nvenc', 'auto'])(
+    'encodes on the card with --encoder %s, with the same format as x264',
+    { timeout: 120_000 },
+    async (choice) => {
+      const out = join(scratch.dir, `card-${choice}.mp4`);
+      const r = await run([
+        'render',
+        SEASON,
+        '-o',
+        out,
+        '--from',
+        '0',
+        '--to',
+        '89',
+        '--short',
+        '720',
+        '--encoder',
+        choice,
+      ]);
+      expect(r.code, r.stderr).toBe(0);
+      expect(r.stderr).toContain('h264_nvenc, cq 24');
+      const probe = execFileSync(
+        ffprobe ?? 'ffprobe',
+        [
+          '-v',
+          'error',
+          '-select_streams',
+          'v:0',
+          '-show_entries',
+          'stream=codec_name,profile,pix_fmt,avg_frame_rate,color_primaries,color_transfer,color_space,color_range:frame=key_frame',
+          '-of',
+          'json',
+          out,
+        ],
+        { encoding: 'utf8' },
+      );
+      const { streams, frames } = JSON.parse(probe) as {
+        streams: Record<string, string>[];
+        frames: { key_frame: number }[];
+      };
+      expect(streams[0]).toMatchObject({
+        codec_name: 'h264',
+        profile: 'High',
+        pix_fmt: 'yuv420p',
+        avg_frame_rate: '30000/1001',
+        color_range: 'tv',
+        color_space: 'bt709',
+        color_transfer: 'bt709',
+        color_primaries: 'bt709',
+      });
+      expect(frames).toHaveLength(90);
+      // A keyframe at least every 2 s (60 frames); a scene cut may add more.
+      const keys = frames.flatMap((f, i) => (f.key_frame === 1 ? [i] : []));
+      const gaps = keys.map((k, i) => (keys[i + 1] ?? frames.length) - k);
+      expect(keys[0]).toBe(0);
+      expect(Math.max(...gaps)).toBeLessThanOrEqual(60);
+    },
+  );
 });
 
 /** `nb_read_frames` of the first video stream. */

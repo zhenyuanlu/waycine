@@ -191,7 +191,8 @@ waycine render trip.waycine.json -o trip.mp4               # render the video
 
 The CLI needs Node.js 22.12 or newer. MP4 output also needs an
 [ffmpeg](https://ffmpeg.org/download.html) with the `libx264` encoder, which
-you install yourself. Every command and flag is in
+you install yourself. With an NVIDIA graphics card, `--encoder nvenc` (or
+`auto`) encodes on the card instead. Every command and flag is in
 [docs/cli.md](docs/cli.md).
 
 ## Project files

@@ -1,14 +1,15 @@
 /**
  * The external ffmpeg: lookup (`--ffmpeg` > `WAYCINE_FFMPEG` > PATH) and an
- * H.264 encoder fed raw RGBA frames on standard input. ffmpeg is never
- * bundled; it is spawned with an argument array (no shell).
+ * H.264 encoder (libx264, or NVIDIA NVENC when asked for) fed raw RGBA frames
+ * on standard input. ffmpeg is never bundled; it is spawned with an argument
+ * array (no shell).
  */
 import { type ChildProcess, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { existsSync, statSync } from 'node:fs';
 import { delimiter, join, resolve } from 'node:path';
 import type { FpsRational } from 'waycine/node';
-import { CliError } from './args.js';
+import { CliError, type EncoderChoice } from './args.js';
 
 /** Where to look for ffmpeg. */
 export interface FfmpegLookup {
@@ -101,6 +102,9 @@ export function findFfmpeg(lookup: FfmpegLookup): string {
   return found;
 }
 
+/** The H.264 encoders: `x264` runs on the CPU, `nvenc` on an NVIDIA graphics card. */
+export type VideoEncoder = 'x264' | 'nvenc';
+
 /** Encoder settings. */
 export interface EncodeSettings {
   /** Frame width in px (even). */
@@ -109,8 +113,10 @@ export interface EncodeSettings {
   height: number;
   /** Exact frame rate. */
   fps: FpsRational;
-  /** x264 constant rate factor, 0..51 (default 16). */
+  /** Quality, 0..51 (default 16): the x264 constant rate factor, mapped to `-cq` for nvenc. */
   crf: number;
+  /** Encoder (default `x264`). */
+  encoder?: VideoEncoder;
   /** Output file path. */
   out: string;
 }
@@ -126,9 +132,43 @@ export const VIDEO_FILTER =
   'setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv';
 
 /**
+ * The nvenc `-cq` that stands for `--crf`: eight steps higher gives about the
+ * quality of x264 at that CRF on rendered map frames (SSIM, PSNR, VMAF). Never
+ * 0, which nvenc reads as "no target"; at most 51.
+ */
+export function nvencCq(crf: number): number {
+  return Math.min(crf + 8, 51);
+}
+
+/** The video codec and its quality settings (profile, GOP and B-frame count are shared). */
+function codecArgs(s: EncodeSettings): string[] {
+  if (s.encoder !== 'nvenc') return ['-c:v', 'libx264', '-preset', 'slow', '-crf', String(s.crf)];
+  return [
+    '-c:v',
+    'h264_nvenc',
+    '-preset',
+    'p7',
+    '-tune',
+    'hq',
+    '-rc',
+    'vbr',
+    '-b:v',
+    '0',
+    '-cq',
+    String(nvencCq(s.crf)),
+    '-multipass',
+    'fullres',
+    '-rc-lookahead',
+    '32',
+    '-b_ref_mode',
+    'middle',
+  ];
+}
+
+/**
  * ffmpeg arguments: raw RGBA on stdin -> H.264 High, yuv420p, BT.709 limited
  * range with explicit colour tags, keyframe every 2 s, 3 B-frames, fast start,
- * no audio. Mirrors the original renderer's final mux.
+ * no audio. With x264 this mirrors the original renderer's final mux.
  */
 export function encoderArgs(s: EncodeSettings): string[] {
   const gop = Math.max(1, Math.round((2 * s.fps.num) / s.fps.den));
@@ -149,12 +189,7 @@ export function encoderArgs(s: EncodeSettings): string[] {
     '-',
     '-vf',
     VIDEO_FILTER,
-    '-c:v',
-    'libx264',
-    '-preset',
-    'slow',
-    '-crf',
-    String(s.crf),
+    ...codecArgs(s),
     '-profile:v',
     'high',
     '-g',
@@ -196,10 +231,14 @@ function stderrTail(child: ChildProcess, max = 2000): () => string {
   return () => tail.trim();
 }
 
-/** Starts ffmpeg with `encoderArgs(settings)`. */
-export function startEncoder(ffmpegPath: string, settings: EncodeSettings): Encoder {
+/** Starts ffmpeg with `args` (default `encoderArgs(settings)`). */
+export function startEncoder(
+  ffmpegPath: string,
+  settings: EncodeSettings,
+  args: readonly string[] = encoderArgs(settings),
+): Encoder {
   const frameBytes = settings.width * settings.height * 4;
-  const child = spawn(ffmpegPath, encoderArgs(settings), {
+  const child = spawn(ffmpegPath, args, {
     stdio: ['pipe', 'ignore', 'pipe'],
     windowsHide: true,
   });
@@ -257,4 +296,62 @@ export function startEncoder(ffmpegPath: string, settings: EncodeSettings): Enco
       await exited;
     },
   };
+}
+
+/** Side of the test picture in px (nvenc refuses very small frames). */
+const PROBE_SIDE = 256;
+
+/**
+ * Encodes one black test picture with the nvenc settings an export would use,
+ * and writes nothing. Returns undefined when it works, else ffmpeg's message.
+ * The encoder list is not enough: a build lists nvenc on computers without an
+ * NVIDIA card, and an old card or driver can refuse the settings.
+ */
+export async function probeNvenc(ffmpegPath: string): Promise<string | undefined> {
+  const settings: EncodeSettings = {
+    width: PROBE_SIDE,
+    height: PROBE_SIDE,
+    fps: { num: 30, den: 1 },
+    crf: 16,
+    encoder: 'nvenc',
+    out: '-',
+  };
+  const args = encoderArgs(settings);
+  args.splice(-1, 0, '-f', 'null');
+  try {
+    const encoder = startEncoder(ffmpegPath, settings, args);
+    await encoder.write(new Uint8Array(PROBE_SIDE * PROBE_SIDE * 4));
+    await encoder.finish();
+    return undefined;
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error);
+  }
+}
+
+/** The encoder an export uses. */
+export interface ChosenEncoder {
+  /** Encoder to use. */
+  encoder: VideoEncoder;
+  /** Why `auto` fell back to x264. */
+  fallback?: string;
+}
+
+/**
+ * Turns an `--encoder` value into the encoder to use. `x264` never runs the
+ * probe. Throws a `CliError` when `nvenc` is asked for by name and does not work.
+ */
+export async function chooseEncoder(
+  choice: EncoderChoice,
+  probe: () => Promise<string | undefined>,
+): Promise<ChosenEncoder> {
+  if (choice === 'x264') return { encoder: 'x264' };
+  const failure = await probe();
+  if (failure === undefined) return { encoder: 'nvenc' };
+  if (choice === 'nvenc') {
+    throw new CliError(
+      `--encoder nvenc does not work with this ffmpeg on this computer. ` +
+        `Use --encoder x264 (the default) or --encoder auto. ${failure}`,
+    );
+  }
+  return { encoder: 'x264', fallback: failure };
 }
